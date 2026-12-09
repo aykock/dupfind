@@ -1,8 +1,13 @@
 CC = gcc
 CFLAGS = -O2 -Wall -Wextra
 
+all: c/walk c/dupfind
+
 c/walk: c/walk.c
 	$(CC) $(CFLAGS) -o $@ $<
 
+c/dupfind: c/dupfind.c
+	$(CC) $(CFLAGS) -o $@ $<
+
 clean:
-	rm -f c/walk
+	rm -f c/walk c/dupfind
