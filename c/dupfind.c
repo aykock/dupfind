@@ -1,31 +1,18 @@
-/*
- * dupfind - step 1: find exact duplicate files
- *
- * How it works:
- *   1. Walk the directory tree with the getdents64 system call.
- *   2. Skip hard links (same device + inode = same file on disk).
- *   3. Group files by size. A file with a unique size has no copy.
- *   4. Hash only the files that share a size (FNV-1a, 64 bit).
- *   5. Files with the same size and the same hash are duplicates.
- *
- * Build:  make
- * Run:    ./c/dupfind <directory>
- */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* glibc has no wrapper for getdents64, so we define the record ourselves */
 struct linux_dirent64 {
     uint64_t       d_ino;
     int64_t        d_off;
-    unsigned short d_reclen;   /* length of this record */
+    unsigned short d_reclen;
     unsigned char  d_type;
     char           d_name[];
 };
@@ -36,7 +23,7 @@ struct file {
     dev_t    dev;
     ino_t    ino;
     uint64_t hash;
-    int      ok;               /* 0 if we could not read the file */
+    int      ok;
 };
 
 static struct file *files;
@@ -58,14 +45,11 @@ static void add_file(const char *path, const struct stat *st)
     nfiles++;
 }
 
-/* ---------- Step 1: walk the directory tree ---------- */
-
 static void walk(int dirfd, const char *path)
 {
     char *buf = malloc(32768);
     long n;
 
-    /* each getdents64 call fills buf with many directory entries */
     while ((n = syscall(SYS_getdents64, dirfd, buf, 32768)) > 0) {
         for (long off = 0; off < n; ) {
             struct linux_dirent64 *d = (struct linux_dirent64 *)(buf + off);
@@ -77,7 +61,6 @@ static void walk(int dirfd, const char *path)
             char child[4096];
             snprintf(child, sizeof child, "%s/%s", path, d->d_name);
 
-            /* AT_SYMLINK_NOFOLLOW: a symlink is reported as a link, not followed */
             struct stat st;
             if (fstatat(dirfd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                 fprintf(stderr, "warning: cannot stat %s\n", child);
@@ -95,15 +78,13 @@ static void walk(int dirfd, const char *path)
             } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
                 add_file(child, &st);
             }
-            /* symlinks, devices, sockets and empty files are ignored */
+
         }
     }
     if (n < 0)
         fprintf(stderr, "warning: cannot read directory %s\n", path);
     free(buf);
 }
-
-/* ---------- Step 2: remove hard links ---------- */
 
 static int cmp_inode(const void *a, const void *b)
 {
@@ -119,7 +100,7 @@ static void remove_hard_links(void)
     size_t kept = 0;
     for (size_t i = 0; i < nfiles; i++) {
         if (kept > 0 && cmp_inode(&files[kept - 1], &files[i]) == 0) {
-            free(files[i].path);           /* same inode: not a real copy */
+            free(files[i].path);
             continue;
         }
         files[kept++] = files[i];
@@ -127,29 +108,57 @@ static void remove_hard_links(void)
     nfiles = kept;
 }
 
-/* ---------- Step 4: hash a file (FNV-1a, 64 bit) ---------- */
+#define FNV_START 14695981039346656037ULL
 
-static int hash_file(struct file *f)
+static uint64_t fnv1a(uint64_t h, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int hash_with_read(struct file *f)
 {
     int fd = open(f->path, O_RDONLY);
     if (fd < 0) return -1;
 
-    uint64_t h = 14695981039346656037ULL;      /* FNV offset basis */
+    uint64_t h = FNV_START;
     unsigned char buf[65536];
     ssize_t n;
-    while ((n = read(fd, buf, sizeof buf)) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            h ^= buf[i];
-            h *= 1099511628211ULL;               /* FNV prime */
-        }
-    }
+    while ((n = read(fd, buf, sizeof buf)) > 0)
+        h = fnv1a(h, buf, n);
     close(fd);
     if (n < 0) return -1;
     f->hash = h;
     return 0;
 }
 
-/* ---------- Steps 3 and 5: group by size, then by hash ---------- */
+static int hash_with_mmap(struct file *f)
+{
+    int fd = open(f->path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size == 0) { close(fd); return -1; }
+
+    unsigned char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return -1;
+
+    madvise(p, st.st_size, MADV_SEQUENTIAL);
+    f->hash = fnv1a(FNV_START, p, st.st_size);
+    munmap(p, st.st_size);
+    return 0;
+}
+
+static int use_mmap = 0;
+
+static int hash_file(struct file *f)
+{
+    return use_mmap ? hash_with_mmap(f) : hash_with_read(f);
+}
 
 static int cmp_size(const void *a, const void *b)
 {
@@ -176,14 +185,22 @@ static void human(double bytes, char *out, size_t len)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <directory>\n", argv[0]);
+    const char *usage = "usage: %s [-m read|mmap] <directory>\n";
+    int opt;
+    while ((opt = getopt(argc, argv, "m:")) != -1) {
+        if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
+        else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
+        else { fprintf(stderr, usage, argv[0]); return 1; }
+    }
+    if (optind != argc - 1) {
+        fprintf(stderr, usage, argv[0]);
         return 1;
     }
+    const char *root = argv[optind];
 
-    int fd = open(argv[1], O_RDONLY | O_DIRECTORY);
-    if (fd < 0) { perror(argv[1]); return 1; }
-    walk(fd, argv[1]);
+    int fd = open(root, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) { perror(root); return 1; }
+    walk(fd, root);
     close(fd);
 
     remove_hard_links();
@@ -192,12 +209,11 @@ int main(int argc, char **argv)
     size_t groups = 0, copies = 0, hashed = 0;
     unsigned long long wasted = 0;
 
-    /* go through runs of files that have the same size */
     for (size_t i = 0; i < nfiles; ) {
         size_t j = i;
         while (j < nfiles && files[j].size == files[i].size) j++;
 
-        if (j - i >= 2) {                       /* only these need hashing */
+        if (j - i >= 2) {
             for (size_t k = i; k < j; k++) {
                 hashed++;
                 if (hash_file(&files[k]) != 0) {
@@ -207,7 +223,6 @@ int main(int argc, char **argv)
             }
             qsort(files + i, j - i, sizeof *files, cmp_hash);
 
-            /* inside the size run, find runs with the same hash */
             for (size_t a = i; a < j; ) {
                 size_t b = a;
                 while (b < j && files[b].ok == files[a].ok && files[b].hash == files[a].hash) b++;
