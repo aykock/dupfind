@@ -176,6 +176,90 @@ static int cmp_hash(const void *a, const void *b)
     return 0;
 }
 
+#define WINDOW     48
+#define BASE       257ULL
+#define MIN_CHUNK  256
+#define MAX_CHUNK  16384
+#define CUT_BITS   10
+#define FIXED_SIZE 1024
+
+struct chunk {
+    size_t   off;
+    size_t   len;
+    uint64_t hash;
+};
+
+static int fixed_chunks = 0;
+
+static size_t make_chunks(const unsigned char *p, size_t n, struct chunk **out)
+{
+    size_t cap = 64, count = 0;
+    struct chunk *c = malloc(cap * sizeof *c);
+
+    uint64_t out_factor = 1;
+    for (int i = 0; i < WINDOW; i++)
+        out_factor *= BASE;
+
+    uint64_t h = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < n; i++) {
+        h = h * BASE + p[i] + 1;
+        if (i >= WINDOW)
+            h -= (p[i - WINDOW] + 1) * out_factor;
+
+        size_t len = i - start + 1;
+        int cut;
+        if (fixed_chunks)
+            cut = (len == FIXED_SIZE);
+        else
+            cut = (len >= MIN_CHUNK && (h >> (64 - CUT_BITS)) == 0) || len >= MAX_CHUNK;
+
+        if (cut || i == n - 1) {
+            if (count == cap) {
+                cap *= 2;
+                c = realloc(c, cap * sizeof *c);
+            }
+            c[count].off  = start;
+            c[count].len  = len;
+            c[count].hash = fnv1a(FNV_START, p + start, len);
+            count++;
+            start = i + 1;
+        }
+    }
+    *out = c;
+    return count;
+}
+
+static unsigned char *map_file(const char *path, size_t *size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size == 0) { close(fd); return NULL; }
+    unsigned char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    *size = st.st_size;
+    return p;
+}
+
+static int show_chunks(const char *path)
+{
+    size_t size;
+    unsigned char *p = map_file(path, &size);
+    if (!p) { fprintf(stderr, "cannot read %s\n", path); return 1; }
+
+    struct chunk *c;
+    size_t n = make_chunks(p, size, &c);
+    for (size_t i = 0; i < n; i++)
+        printf("%8zu %6zu %016llx\n", c[i].off, c[i].len, (unsigned long long)c[i].hash);
+    printf("%zu chunks, average %.0f bytes\n", n, (double)size / n);
+
+    free(c);
+    munmap(p, size);
+    return 0;
+}
+
 static struct file **todo;
 static size_t ntodo;
 static size_t next_job;
@@ -219,21 +303,28 @@ static void human(double bytes, char *out, size_t len)
 
 int main(int argc, char **argv)
 {
-    const char *usage = "usage: %s [-m read|mmap] [-t threads] <directory>\n";
+    const char *usage =
+        "usage: %s [-m read|mmap] [-t threads] <directory>\n"
+        "       %s -C <file> [-f]   show the chunks of one file\n";
     int nthreads = 1;
+    const char *chunk_path = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "m:t:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:t:C:f")) != -1) {
         if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
         else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
         else if (opt == 't') nthreads = atoi(optarg);
-        else { fprintf(stderr, usage, argv[0]); return 1; }
+        else if (opt == 'C') chunk_path = optarg;
+        else if (opt == 'f') fixed_chunks = 1;
+        else { fprintf(stderr, usage, argv[0], argv[0]); return 1; }
     }
+    if (chunk_path)
+        return show_chunks(chunk_path);
     if (nthreads < 1 || nthreads > 64) {
         fprintf(stderr, "threads must be between 1 and 64\n");
         return 1;
     }
     if (optind != argc - 1) {
-        fprintf(stderr, usage, argv[0]);
+        fprintf(stderr, usage, argv[0], argv[0]);
         return 1;
     }
     const char *root = argv[optind];
