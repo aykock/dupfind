@@ -25,6 +25,7 @@ struct file {
     ino_t    ino;
     uint64_t hash;
     int      ok;
+    uint64_t *sig;
 };
 
 static struct file *files;
@@ -43,6 +44,7 @@ static void add_file(const char *path, const struct stat *st)
     files[nfiles].ino  = st->st_ino;
     files[nfiles].hash = 0;
     files[nfiles].ok   = 1;
+    files[nfiles].sig  = NULL;
     nfiles++;
 }
 
@@ -260,6 +262,113 @@ static int show_chunks(const char *path)
     return 0;
 }
 
+#define K 128
+
+static uint64_t mix(uint64_t x)
+{
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static void minhash(const struct chunk *c, size_t n, uint64_t *sig)
+{
+    for (int k = 0; k < K; k++)
+        sig[k] = UINT64_MAX;
+    for (size_t i = 0; i < n; i++)
+        for (int k = 0; k < K; k++) {
+            uint64_t v = mix(c[i].hash ^ ((k + 1) * 0x9e3779b97f4a7c15ULL));
+            if (v < sig[k]) sig[k] = v;
+        }
+}
+
+static double estimate(const uint64_t *a, const uint64_t *b)
+{
+    int same = 0;
+    for (int k = 0; k < K; k++)
+        if (a[k] == b[k]) same++;
+    return (double)same / K;
+}
+
+static int file_signature(struct file *f)
+{
+    size_t size;
+    unsigned char *p = map_file(f->path, &size);
+    if (!p) return -1;
+    struct chunk *c;
+    size_t n = make_chunks(p, size, &c);
+    f->sig = malloc(K * sizeof *f->sig);
+    minhash(c, n, f->sig);
+    free(c);
+    munmap(p, size);
+    return 0;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int cmp_chunk_hash(const void *a, const void *b)
+{
+    return cmp_u64(&((const struct chunk *)a)->hash, &((const struct chunk *)b)->hash);
+}
+
+static size_t unique_hashes(struct chunk *c, size_t n, uint64_t *out)
+{
+    for (size_t i = 0; i < n; i++) out[i] = c[i].hash;
+    qsort(out, n, sizeof *out, cmp_u64);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++)
+        if (u == 0 || out[u - 1] != out[i]) out[u++] = out[i];
+    return u;
+}
+
+static int compare_two(const char *pa, const char *pb)
+{
+    size_t sa, sb;
+    unsigned char *a = map_file(pa, &sa), *b = map_file(pb, &sb);
+    if (!a || !b) { fprintf(stderr, "cannot read %s\n", a ? pb : pa); return 1; }
+
+    struct chunk *ca, *cb;
+    size_t na = make_chunks(a, sa, &ca), nb = make_chunks(b, sb, &cb);
+
+    uint64_t *ua = malloc(na * sizeof *ua), *ub = malloc(nb * sizeof *ub);
+    size_t una = unique_hashes(ca, na, ua), unb = unique_hashes(cb, nb, ub);
+    size_t common = 0;
+    for (size_t i = 0, j = 0; i < una && j < unb; ) {
+        if (ua[i] == ub[j]) { common++; i++; j++; }
+        else if (ua[i] < ub[j]) i++;
+        else j++;
+    }
+    double jaccard = (double)common / (una + unb - common);
+
+    qsort(ca, na, sizeof *ca, cmp_chunk_hash);
+    unsigned long long shared = 0;
+    for (size_t i = 0; i < nb; i++)
+        if (bsearch(&cb[i], ca, na, sizeof *ca, cmp_chunk_hash))
+            shared += cb[i].len;
+
+    uint64_t siga[K], sigb[K];
+    minhash(ca, na, siga);
+    minhash(cb, nb, sigb);
+
+    printf("%s: %zu chunks\n", pa, na);
+    printf("%s: %zu chunks\n", pb, nb);
+    printf("common chunks:        %zu\n", common);
+    printf("exact similarity:     %.1f%%\n", jaccard * 100);
+    printf("MinHash estimate:     %.1f%% (%d values)\n", estimate(siga, sigb) * 100, K);
+    printf("shared bytes:         %llu of %zu\n", shared, sb);
+
+    free(ca); free(cb); free(ua); free(ub);
+    munmap(a, sa); munmap(b, sb);
+    return 0;
+}
+
+static int sim_mode = 0;
+
 static struct file **todo;
 static size_t ntodo;
 static size_t next_job;
@@ -275,7 +384,8 @@ static void *worker(void *arg)
 
         if (k >= ntodo) break;
         struct file *f = todo[k];
-        if (hash_file(f) != 0) {
+        int err = sim_mode ? file_signature(f) : hash_file(f);
+        if (err != 0) {
             fprintf(stderr, "warning: cannot read %s\n", f->path);
             f->ok = 0;
         }
@@ -293,6 +403,51 @@ static void hash_all(int nthreads)
         pthread_join(tid[t], NULL);
 }
 
+struct pair {
+    double sim;
+    struct file *a, *b;
+};
+
+static int cmp_pair(const void *x, const void *y)
+{
+    double a = ((const struct pair *)x)->sim, b = ((const struct pair *)y)->sim;
+    return a < b ? 1 : a > b ? -1 : 0;
+}
+
+static int find_similar(int nthreads, double threshold)
+{
+    todo = malloc((nfiles + 1) * sizeof *todo);
+    for (size_t i = 0; i < nfiles; i++)
+        todo[ntodo++] = &files[i];
+    hash_all(nthreads);
+
+    size_t cap = 64, npairs = 0, compared = 0;
+    struct pair *pairs = malloc(cap * sizeof *pairs);
+    for (size_t i = 0; i < nfiles; i++) {
+        if (!files[i].ok) continue;
+        for (size_t j = i + 1; j < nfiles; j++) {
+            if (!files[j].ok) continue;
+            compared++;
+            double s = estimate(files[i].sig, files[j].sig) * 100;
+            if (s >= threshold) {
+                if (npairs == cap) { cap *= 2; pairs = realloc(pairs, cap * sizeof *pairs); }
+                pairs[npairs++] = (struct pair){ s, &files[i], &files[j] };
+            }
+        }
+    }
+    qsort(pairs, npairs, sizeof *pairs, cmp_pair);
+    for (size_t i = 0; i < npairs; i++)
+        printf("%5.1f%%  %s  %s\n", pairs[i].sim, pairs[i].a->path, pairs[i].b->path);
+    printf("Compared %zu pairs of %zu files, %zu pairs at least %.0f%% similar.\n",
+           compared, nfiles, npairs, threshold);
+
+    for (size_t i = 0; i < nfiles; i++) { free(files[i].sig); free(files[i].path); }
+    free(pairs);
+    free(todo);
+    free(files);
+    return 0;
+}
+
 static void human(double bytes, char *out, size_t len)
 {
     const char *unit[] = { "B", "KB", "MB", "GB", "TB" };
@@ -305,26 +460,36 @@ int main(int argc, char **argv)
 {
     const char *usage =
         "usage: %s [-m read|mmap] [-t threads] <directory>\n"
-        "       %s -C <file> [-f]   show the chunks of one file\n";
+        "       %s -s <percent> [-t threads] <directory>   find similar files\n"
+        "       %s -C <file> [-f]          show the chunks of one file\n"
+        "       %s -S <file1> <file2>      compare two files\n";
     int nthreads = 1;
     const char *chunk_path = NULL;
+    int compare = 0;
+    double threshold = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "m:t:C:f")) != -1) {
+    while ((opt = getopt(argc, argv, "m:t:C:fSs:")) != -1) {
         if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
         else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
         else if (opt == 't') nthreads = atoi(optarg);
         else if (opt == 'C') chunk_path = optarg;
         else if (opt == 'f') fixed_chunks = 1;
-        else { fprintf(stderr, usage, argv[0], argv[0]); return 1; }
+        else if (opt == 'S') compare = 1;
+        else if (opt == 's') { sim_mode = 1; threshold = atof(optarg); }
+        else { fprintf(stderr, usage, argv[0], argv[0], argv[0], argv[0]); return 1; }
     }
     if (chunk_path)
         return show_chunks(chunk_path);
+    if (compare) {
+        if (optind != argc - 2) { fprintf(stderr, usage, argv[0], argv[0], argv[0], argv[0]); return 1; }
+        return compare_two(argv[optind], argv[optind + 1]);
+    }
     if (nthreads < 1 || nthreads > 64) {
         fprintf(stderr, "threads must be between 1 and 64\n");
         return 1;
     }
     if (optind != argc - 1) {
-        fprintf(stderr, usage, argv[0], argv[0]);
+        fprintf(stderr, usage, argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
     const char *root = argv[optind];
@@ -335,6 +500,10 @@ int main(int argc, char **argv)
     close(fd);
 
     remove_hard_links();
+
+    if (sim_mode)
+        return find_similar(nthreads, threshold);
+
     qsort(files, nfiles, sizeof *files, cmp_size);
 
     todo = malloc((nfiles + 1) * sizeof *todo);
