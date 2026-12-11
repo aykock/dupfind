@@ -414,6 +414,88 @@ static int cmp_pair(const void *x, const void *y)
     return a < b ? 1 : a > b ? -1 : 0;
 }
 
+#define BANDS 32
+#define ROWS  (K / BANDS)
+
+static int use_lsh = 1;
+
+struct entry {
+    uint64_t key;
+    size_t   file;
+};
+
+struct cand {
+    size_t i, j;
+};
+
+static int cmp_entry(const void *x, const void *y)
+{
+    return cmp_u64(&((const struct entry *)x)->key, &((const struct entry *)y)->key);
+}
+
+static int cmp_cand(const void *x, const void *y)
+{
+    const struct cand *a = x, *b = y;
+    if (a->i != b->i) return a->i < b->i ? -1 : 1;
+    if (a->j != b->j) return a->j < b->j ? -1 : 1;
+    return 0;
+}
+
+static size_t lsh_candidates(struct cand **out)
+{
+    size_t cap = 64, n = 0;
+    struct cand *c = malloc(cap * sizeof *c);
+    struct entry *e = malloc((nfiles + 1) * sizeof *e);
+
+    for (int band = 0; band < BANDS; band++) {
+        size_t ne = 0;
+        for (size_t f = 0; f < nfiles; f++) {
+            if (!files[f].ok) continue;
+            uint64_t key = fnv1a(FNV_START ^ band, (const unsigned char *)(files[f].sig + band * ROWS),
+                                 ROWS * sizeof(uint64_t));
+            e[ne++] = (struct entry){ key, f };
+        }
+        qsort(e, ne, sizeof *e, cmp_entry);
+
+        for (size_t a = 0; a < ne; ) {
+            size_t b = a;
+            while (b < ne && e[b].key == e[a].key) b++;
+            for (size_t x = a; x < b; x++)
+                for (size_t y = x + 1; y < b; y++) {
+                    if (n == cap) { cap *= 2; c = realloc(c, cap * sizeof *c); }
+                    size_t i = e[x].file, j = e[y].file;
+                    c[n++] = (struct cand){ i < j ? i : j, i < j ? j : i };
+                }
+            a = b;
+        }
+    }
+
+    qsort(c, n, sizeof *c, cmp_cand);
+    size_t u = 0;
+    for (size_t k = 0; k < n; k++)
+        if (u == 0 || cmp_cand(&c[u - 1], &c[k]) != 0) c[u++] = c[k];
+
+    free(e);
+    *out = c;
+    return u;
+}
+
+static size_t all_pairs(struct cand **out)
+{
+    size_t cap = 64, n = 0;
+    struct cand *c = malloc(cap * sizeof *c);
+    for (size_t i = 0; i < nfiles; i++) {
+        if (!files[i].ok) continue;
+        for (size_t j = i + 1; j < nfiles; j++) {
+            if (!files[j].ok) continue;
+            if (n == cap) { cap *= 2; c = realloc(c, cap * sizeof *c); }
+            c[n++] = (struct cand){ i, j };
+        }
+    }
+    *out = c;
+    return n;
+}
+
 static int find_similar(int nthreads, double threshold)
 {
     todo = malloc((nfiles + 1) * sizeof *todo);
@@ -421,27 +503,28 @@ static int find_similar(int nthreads, double threshold)
         todo[ntodo++] = &files[i];
     hash_all(nthreads);
 
-    size_t cap = 64, npairs = 0, compared = 0;
-    struct pair *pairs = malloc(cap * sizeof *pairs);
-    for (size_t i = 0; i < nfiles; i++) {
-        if (!files[i].ok) continue;
-        for (size_t j = i + 1; j < nfiles; j++) {
-            if (!files[j].ok) continue;
-            compared++;
-            double s = estimate(files[i].sig, files[j].sig) * 100;
-            if (s >= threshold) {
-                if (npairs == cap) { cap *= 2; pairs = realloc(pairs, cap * sizeof *pairs); }
-                pairs[npairs++] = (struct pair){ s, &files[i], &files[j] };
-            }
-        }
+    struct cand *c;
+    size_t nc = use_lsh ? lsh_candidates(&c) : all_pairs(&c);
+
+    size_t npairs = 0;
+    struct pair *pairs = malloc((nc + 1) * sizeof *pairs);
+    for (size_t k = 0; k < nc; k++) {
+        struct file *a = &files[c[k].i], *b = &files[c[k].j];
+        double s = estimate(a->sig, b->sig) * 100;
+        if (s >= threshold)
+            pairs[npairs++] = (struct pair){ s, a, b };
     }
+
     qsort(pairs, npairs, sizeof *pairs, cmp_pair);
     for (size_t i = 0; i < npairs; i++)
         printf("%5.1f%%  %s  %s\n", pairs[i].sim, pairs[i].a->path, pairs[i].b->path);
-    printf("Compared %zu pairs of %zu files, %zu pairs at least %.0f%% similar.\n",
-           compared, nfiles, npairs, threshold);
+
+    double total = (double)nfiles * (nfiles - 1) / 2;
+    printf("%s: compared %zu of %.0f possible pairs (%zu files), %zu pairs at least %.0f%% similar.\n",
+           use_lsh ? "LSH" : "All pairs", nc, total, nfiles, npairs, threshold);
 
     for (size_t i = 0; i < nfiles; i++) { free(files[i].sig); free(files[i].path); }
+    free(c);
     free(pairs);
     free(todo);
     free(files);
@@ -460,7 +543,7 @@ int main(int argc, char **argv)
 {
     const char *usage =
         "usage: %s [-m read|mmap] [-t threads] <directory>\n"
-        "       %s -s <percent> [-t threads] <directory>   find similar files\n"
+        "       %s -s <percent> [-a] [-t threads] <directory>   find similar files (-a: compare all pairs, no LSH)\n"
         "       %s -C <file> [-f]          show the chunks of one file\n"
         "       %s -S <file1> <file2>      compare two files\n";
     int nthreads = 1;
@@ -468,13 +551,14 @@ int main(int argc, char **argv)
     int compare = 0;
     double threshold = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "m:t:C:fSs:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:t:C:fSs:a")) != -1) {
         if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
         else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
         else if (opt == 't') nthreads = atoi(optarg);
         else if (opt == 'C') chunk_path = optarg;
         else if (opt == 'f') fixed_chunks = 1;
         else if (opt == 'S') compare = 1;
+        else if (opt == 'a') use_lsh = 0;
         else if (opt == 's') { sim_mode = 1; threshold = atof(optarg); }
         else { fprintf(stderr, usage, argv[0], argv[0], argv[0], argv[0]); return 1; }
     }
