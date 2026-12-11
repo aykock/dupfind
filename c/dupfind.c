@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -175,6 +176,39 @@ static int cmp_hash(const void *a, const void *b)
     return 0;
 }
 
+static struct file **todo;
+static size_t ntodo;
+static size_t next_job;
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&job_lock);
+        size_t k = next_job++;
+        pthread_mutex_unlock(&job_lock);
+
+        if (k >= ntodo) break;
+        struct file *f = todo[k];
+        if (hash_file(f) != 0) {
+            fprintf(stderr, "warning: cannot read %s\n", f->path);
+            f->ok = 0;
+        }
+    }
+    return NULL;
+}
+
+static void hash_all(int nthreads)
+{
+    pthread_t tid[64];
+    next_job = 0;
+    for (int t = 0; t < nthreads; t++)
+        pthread_create(&tid[t], NULL, worker, NULL);
+    for (int t = 0; t < nthreads; t++)
+        pthread_join(tid[t], NULL);
+}
+
 static void human(double bytes, char *out, size_t len)
 {
     const char *unit[] = { "B", "KB", "MB", "GB", "TB" };
@@ -185,12 +219,18 @@ static void human(double bytes, char *out, size_t len)
 
 int main(int argc, char **argv)
 {
-    const char *usage = "usage: %s [-m read|mmap] <directory>\n";
+    const char *usage = "usage: %s [-m read|mmap] [-t threads] <directory>\n";
+    int nthreads = 1;
     int opt;
-    while ((opt = getopt(argc, argv, "m:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:t:")) != -1) {
         if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
         else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
+        else if (opt == 't') nthreads = atoi(optarg);
         else { fprintf(stderr, usage, argv[0]); return 1; }
+    }
+    if (nthreads < 1 || nthreads > 64) {
+        fprintf(stderr, "threads must be between 1 and 64\n");
+        return 1;
     }
     if (optind != argc - 1) {
         fprintf(stderr, usage, argv[0]);
@@ -206,7 +246,19 @@ int main(int argc, char **argv)
     remove_hard_links();
     qsort(files, nfiles, sizeof *files, cmp_size);
 
-    size_t groups = 0, copies = 0, hashed = 0;
+    todo = malloc((nfiles + 1) * sizeof *todo);
+    for (size_t i = 0; i < nfiles; ) {
+        size_t j = i;
+        while (j < nfiles && files[j].size == files[i].size) j++;
+        if (j - i >= 2)
+            for (size_t k = i; k < j; k++)
+                todo[ntodo++] = &files[k];
+        i = j;
+    }
+
+    hash_all(nthreads);
+
+    size_t groups = 0, copies = 0;
     unsigned long long wasted = 0;
 
     for (size_t i = 0; i < nfiles; ) {
@@ -214,13 +266,6 @@ int main(int argc, char **argv)
         while (j < nfiles && files[j].size == files[i].size) j++;
 
         if (j - i >= 2) {
-            for (size_t k = i; k < j; k++) {
-                hashed++;
-                if (hash_file(&files[k]) != 0) {
-                    fprintf(stderr, "warning: cannot read %s\n", files[k].path);
-                    files[k].ok = 0;
-                }
-            }
             qsort(files + i, j - i, sizeof *files, cmp_hash);
 
             for (size_t a = i; a < j; ) {
@@ -242,10 +287,11 @@ int main(int argc, char **argv)
 
     char w[32];
     human((double)wasted, w, sizeof w);
-    printf("Scanned %zu files, hashed %zu.\n", nfiles, hashed);
+    printf("Scanned %zu files, hashed %zu.\n", nfiles, ntodo);
     printf("Found %zu duplicate groups, %zu extra copies, %s wasted.\n", groups, copies, w);
 
     for (size_t i = 0; i < nfiles; i++) free(files[i].path);
+    free(todo);
     free(files);
     return 0;
 }
