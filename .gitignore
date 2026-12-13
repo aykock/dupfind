@@ -1,3 +1,4 @@
 c/walk
 c/dupfind
 tests/gen
+rust/target/
