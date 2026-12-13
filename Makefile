@@ -1,7 +1,12 @@
 CC = gcc
+
+.PHONY: all rust clean
 CFLAGS = -O2 -Wall -Wextra -pthread
 
 all: c/walk c/dupfind tests/gen
+
+rust:
+	cd rust && cargo build --release
 
 c/walk: c/walk.c
 	$(CC) $(CFLAGS) -o $@ $<
@@ -14,3 +19,4 @@ tests/gen: tests/gen.c
 
 clean:
 	rm -f c/walk c/dupfind tests/gen
+	rm -rf rust/target

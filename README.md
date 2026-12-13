@@ -20,6 +20,19 @@ This builds three programs:
 - `c/walk`: the first prototype (directory walk with `getdents64`)
 - `tests/gen`: the test data generator
 
+## Rust version
+
+`rust/` holds a second implementation of the same tool in Rust, written to compare the two languages. It has the same options and prints the same output. It makes the same system calls through the `libc` crate (`getdents64`, `fstatat`, `openat`, `mmap`); file reading with `read()` uses Rust's standard library, which calls the same system call.
+
+Needs Rust 1.85 or newer (`curl https://sh.rustup.rs -sSf | sh`).
+
+```bash
+make rust                                     # or: cd rust && cargo build --release
+./rust/target/release/dupfind -t 4 ~/Documents
+```
+
+The unsafe code is limited to 9 `unsafe` blocks, each with a `SAFETY` comment: the raw `getdents64`, `fstatat` and `openat` calls, and creating, reading and removing a memory mapping. The rest, including the thread pool, is safe Rust.
+
 ## Usage
 
 ```
@@ -87,6 +100,7 @@ Run from the repository root. Needs hyperfine, gnuplot, fdupes, rdfind, jdupes a
 ./bench/accuracy.sh /tmp/g 50   # recall and precision of dupfind and ssdeep
 ./bench/speed.sh                # all timing experiments (about 10 minutes, asks for sudo once)
 ./bench/plot.sh                 # draws the graphs into results/
+./bench/rust_vs_c.sh            # C vs Rust: speed, thread scaling, peak memory, lines of code, unsafe blocks
 ```
 
 Results on our VM (Ubuntu, kernel 7.0, 4 vCPUs, 8 GB RAM, VMware Workstation):
