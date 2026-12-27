@@ -1,5 +1,5 @@
 #!/bin/bash
-D=${1:-/tmp/bench}
+D=${1:-$HOME/dupfind_bench}
 OUT=results
 mkdir -p $OUT
 DROP="sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null"

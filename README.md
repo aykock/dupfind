@@ -109,7 +109,9 @@ Results on our VM (Ubuntu, kernel 7.0, 4 vCPUs, 8 GB RAM, VMware Workstation):
 |---|---|
 | Exact duplicates, 2,000 files, 250 MB | dupfind (4 threads) 75 ms, jdupes 51 ms, rdfind 97 ms, fdupes 196 ms |
 | Threads 1 → 4 | 3.35x faster (exact), 3.17x faster (similarity) |
-| `read` vs `mmap`, cold cache | 274 ms vs 347 ms |
+| `read` vs `mmap`, warm cache | 263 ms vs 273 ms |
+| `read` vs `mmap`, cold cache (files on disk) | 679 ms vs 737 ms |
+| C vs Rust, 4 threads | 73 ms vs 74 ms (exact), 207 ms vs 207 ms (similarity) |
 | LSH vs all pairs, 20,000 files | 0.34 s vs 11.2 s |
 | Recall with 1 / 5 / 20 edits | dupfind 100% / 100% / 65.5%, ssdeep 100% / 100% / 59% |
 
