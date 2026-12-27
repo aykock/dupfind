@@ -1,0 +1,5 @@
+version,mode,peak_rss_kb
+C,exact,2488
+C,similar,6584
+Rust,exact,3068
+Rust,similar,6284
