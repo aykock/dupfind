@@ -9,6 +9,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifdef USE_URING
+#include <liburing.h>
+#endif
 
 struct linux_dirent64 {
     uint64_t       d_ino;
@@ -156,11 +159,93 @@ static int hash_with_mmap(struct file *f)
     return 0;
 }
 
-static int use_mmap = 0;
+#define PREFIX 4096
+
+static int hash_prefix(struct file *f)
+{
+    int fd = open(f->path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    unsigned char buf[PREFIX];
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    if (n < 0) return -1;
+    f->hash = fnv1a(FNV_START, buf, n);
+    return 0;
+}
+
+enum { M_READ, M_MMAP, M_URING };
+
+static int method = M_READ;
+static int prefix_mode = 0;
+
+#ifdef USE_URING
+#define BLOCK 65536
+#define DEPTH 8
+
+static __thread struct io_uring ring;
+static __thread unsigned char *ring_buf;
+
+static void ring_start(void)
+{
+    int err = io_uring_queue_init(DEPTH, &ring, 0);
+    if (err < 0) {
+        fprintf(stderr, "io_uring: %s\n", strerror(-err));
+        exit(1);
+    }
+    ring_buf = malloc(DEPTH * BLOCK);
+}
+
+static void ring_stop(void)
+{
+    io_uring_queue_exit(&ring);
+    free(ring_buf);
+}
+
+static int hash_with_uring(struct file *f)
+{
+    int fd = open(f->path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    uint64_t h = FNV_START;
+    off_t off = 0;
+    while (off < f->size) {
+        off_t start = off;
+        int n = 0;
+        while (n < DEPTH && off < f->size) {
+            size_t len = f->size - off < BLOCK ? f->size - off : BLOCK;
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            io_uring_prep_read(sqe, fd, ring_buf + n * BLOCK, len, off);
+            io_uring_sqe_set_data64(sqe, len);
+            off += len;
+            n++;
+        }
+        io_uring_submit_and_wait(&ring, n);
+
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            struct io_uring_cqe *cqe;
+            if (io_uring_wait_cqe(&ring, &cqe) < 0) { close(fd); return -1; }
+            if (cqe->res < 0 || (uint64_t)cqe->res != io_uring_cqe_get_data64(cqe)) bad = 1;
+            io_uring_cqe_seen(&ring, cqe);
+        }
+        if (bad) { close(fd); return hash_with_read(f); }
+
+        h = fnv1a(h, ring_buf, off - start);
+    }
+    close(fd);
+    f->hash = h;
+    return 0;
+}
+#endif
 
 static int hash_file(struct file *f)
 {
-    return use_mmap ? hash_with_mmap(f) : hash_with_read(f);
+    if (prefix_mode) return hash_prefix(f);
+#ifdef USE_URING
+    if (method == M_URING) return hash_with_uring(f);
+#endif
+    return method == M_MMAP ? hash_with_mmap(f) : hash_with_read(f);
 }
 
 static int cmp_size(const void *a, const void *b)
@@ -377,6 +462,9 @@ static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *worker(void *arg)
 {
     (void)arg;
+#ifdef USE_URING
+    if (method == M_URING) ring_start();
+#endif
     for (;;) {
         pthread_mutex_lock(&job_lock);
         size_t k = next_job++;
@@ -390,6 +478,9 @@ static void *worker(void *arg)
             f->ok = 0;
         }
     }
+#ifdef USE_URING
+    if (method == M_URING) ring_stop();
+#endif
     return NULL;
 }
 
@@ -531,6 +622,32 @@ static int find_similar(int nthreads, double threshold)
     return 0;
 }
 
+static void filter_by_prefix(int nthreads)
+{
+    prefix_mode = 1;
+    hash_all(nthreads);
+    prefix_mode = 0;
+
+    ntodo = 0;
+    for (size_t i = 0; i < nfiles; ) {
+        size_t j = i;
+        while (j < nfiles && files[j].size == files[i].size) j++;
+        if (j - i >= 2) {
+            qsort(files + i, j - i, sizeof *files, cmp_hash);
+            for (size_t a = i; a < j; ) {
+                size_t b = a;
+                while (b < j && files[b].ok == files[a].ok && files[b].hash == files[a].hash) b++;
+                for (size_t k = a; k < b; k++) {
+                    if (files[k].ok && b - a >= 2) todo[ntodo++] = &files[k];
+                    else files[k].ok = 0;
+                }
+                a = b;
+            }
+        }
+        i = j;
+    }
+}
+
 static void human(double bytes, char *out, size_t len)
 {
     const char *unit[] = { "B", "KB", "MB", "GB", "TB" };
@@ -542,18 +659,23 @@ static void human(double bytes, char *out, size_t len)
 int main(int argc, char **argv)
 {
     const char *usage =
-        "usage: %s [-m read|mmap] [-t threads] <directory>\n"
+        "usage: %s [-m read|mmap|uring] [-p] [-t threads] <directory>   (-p: compare first 4 KB before hashing)\n"
         "       %s -s <percent> [-a] [-t threads] <directory>   find similar files (-a: compare all pairs, no LSH)\n"
         "       %s -C <file> [-f]          show the chunks of one file\n"
         "       %s -S <file1> <file2>      compare two files\n";
     int nthreads = 1;
     const char *chunk_path = NULL;
     int compare = 0;
+    int use_prefix = 0;
     double threshold = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "m:t:C:fSs:a")) != -1) {
-        if (opt == 'm' && strcmp(optarg, "read") == 0)      use_mmap = 0;
-        else if (opt == 'm' && strcmp(optarg, "mmap") == 0) use_mmap = 1;
+    while ((opt = getopt(argc, argv, "m:t:C:fSs:ap")) != -1) {
+        if (opt == 'm' && strcmp(optarg, "read") == 0)      method = M_READ;
+        else if (opt == 'm' && strcmp(optarg, "mmap") == 0) method = M_MMAP;
+#ifdef USE_URING
+        else if (opt == 'm' && strcmp(optarg, "uring") == 0) method = M_URING;
+#endif
+        else if (opt == 'p') use_prefix = 1;
         else if (opt == 't') nthreads = atoi(optarg);
         else if (opt == 'C') chunk_path = optarg;
         else if (opt == 'f') fixed_chunks = 1;
@@ -600,6 +722,8 @@ int main(int argc, char **argv)
         i = j;
     }
 
+    if (use_prefix)
+        filter_by_prefix(nthreads);
     hash_all(nthreads);
 
     size_t groups = 0, copies = 0;

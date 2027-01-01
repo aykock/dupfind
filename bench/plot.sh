@@ -18,8 +18,9 @@ set xrange [-0.6:3.6]
 plot "tools.csv" using 0:2:3:xtic(1) with boxerrorbars lc rgb "#4878d0" notitle
 
 set output "io.png"
-set title "read vs mmap, 1 thread"
-set xrange [-0.6:1.6]
+set title "read, mmap and io_uring, 1 thread" noenhanced
+set key outside bottom center horizontal
+set xrange [-0.6:2.6]
 set style data histogram
 set style histogram errorbars gap 2 lw 1
 plot "< paste -d, io_cold.csv io_warm.csv" using 2:3:xtic(1) title "cold cache" lc rgb "#4878d0", \
@@ -33,7 +34,7 @@ set ylabel "speedup over 1 thread"
 set xrange [0.8:8.5]
 set yrange [0:*]
 set xtics (1, 2, 4, 8)
-set key top left
+set key inside top left vertical
 stats "threads_exact.csv" using 2 nooutput name "E"
 stats "threads_sim.csv" using 2 nooutput name "S"
 e1 = system("awk -F, 'NR==2{print $2}' threads_exact.csv")

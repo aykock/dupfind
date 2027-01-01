@@ -1,0 +1,4 @@
+method,calls
+read,6685
+mmap,1815
+uring,1802

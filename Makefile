@@ -3,6 +3,11 @@ CC = gcc
 .PHONY: all rust clean
 CFLAGS = -O2 -Wall -Wextra -pthread
 
+ifneq ($(wildcard /usr/include/liburing.h),)
+URING_CFLAGS = -DUSE_URING
+URING_LIBS = -luring
+endif
+
 all: c/walk c/dupfind tests/gen
 
 rust:
@@ -12,7 +17,7 @@ c/walk: c/walk.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 c/dupfind: c/dupfind.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(URING_CFLAGS) -o $@ $< $(URING_LIBS)
 
 tests/gen: tests/gen.c
 	$(CC) $(CFLAGS) -o $@ $<
